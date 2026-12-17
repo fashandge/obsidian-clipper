@@ -272,6 +272,121 @@ function collectClassic(doc: Document, statusId: string): Collected | null {
 }
 
 // ---------------------------------------------------------------------------
+// Redesign markup (Nov 2026): bare <article>s in a <ul> of <li>s, no data-testid
+// and no data-tweet-id. A post is identified by its own /<handle>/status/<id>
+// links. Logged in, the focal post carries NO bare permalink — only
+// /status/<id>/history, /analytics and /quotes — which defuddle's
+// TwitterExtractor (0.19.x) does not recognise, so it drops the focal post and
+// promotes the first reply to "main". The list also ends in a "Discover more"
+// <li> that holds its <h2> AND unrelated posts, which defuddle appends as replies.
+// ---------------------------------------------------------------------------
+
+const REDESIGN_STATUS_HREF_RE = /^(?:https?:\/\/(?:www\.)?(?:x|twitter)\.com)?\/(\w{1,15})\/status\/(\d+)(?:[/?#]|$)/;
+const EMBEDDED_POST = '[data-slot="embedded-tweet-frame"]';
+
+/** Matches of `selector` in `root` that aren't inside a post nested in it. */
+function ownRedesign<T extends Element>(root: HTMLElement, selector: string): T[] {
+	return Array.from(root.querySelectorAll<T>(selector)).filter(el => {
+		const scope = el.parentElement?.closest(`article, ${EMBEDDED_POST}`);
+		return !scope || scope === root || !root.contains(scope);
+	});
+}
+
+/** The post's author handle and id, from any of its own status links. */
+function redesignStatus(art: HTMLElement): { handle: string; id: string } | null {
+	for (const a of ownRedesign<HTMLAnchorElement>(art, 'a[href]')) {
+		const m = (a.getAttribute('href') ?? '').match(REDESIGN_STATUS_HREF_RE);
+		if (m) return { handle: m[1], id: m[2] };
+	}
+	return null;
+}
+
+/** Post ids since November 2010 encode their creation time. */
+function snowflakeDate(id: string): string {
+	if (id.length < 15) return '';
+	const time = Math.floor(Number(id) / 4194304) + 1288834974657;
+	return new Date(time).toISOString().split('T')[0];
+}
+
+function redesignTextLines(textEl: HTMLElement): string[] {
+	const clone = textEl.cloneNode(true) as HTMLElement;
+	clone.querySelectorAll('img').forEach(img => {
+		img.replaceWith(clone.ownerDocument.createTextNode(img.getAttribute('alt') ?? ''));
+	});
+	// t.co links display a truncated URL ("youtube.com/watch?v=Vd6YDD…"); their
+	// title holds the full one.
+	clone.querySelectorAll('a[title]').forEach(a => {
+		const title = a.getAttribute('title') ?? '';
+		if (/^https?:\/\//.test(title)) a.textContent = title;
+	});
+	return splitLines(clone.textContent ?? '');
+}
+
+function parseRedesignTweet(art: HTMLElement): ParsedTweet {
+	const status = redesignStatus(art);
+	const id = status?.id ?? '';
+	const handle = status ? `@${status.handle}` : '';
+	const profilePath = status ? `/${status.handle}`.toLowerCase() : '';
+	const name = profilePath
+		? ownRedesign<HTMLAnchorElement>(art, 'a[href]')
+			.filter(a => (a.getAttribute('href') ?? '').toLowerCase() === profilePath)
+			.map(a => (a.textContent ?? '').trim())
+			.find(t => t && !t.startsWith('@')) ?? ''
+		: '';
+
+	const textEl = ownRedesign<HTMLElement>(art, 'div[dir="auto"][lang]')[0];
+	const textLines = textEl ? redesignTextLines(textEl) : [];
+
+	const images: { src: string; alt: string }[] = [];
+	for (const img of ownRedesign<HTMLImageElement>(art, 'img[src*="pbs.twimg.com/media"]')) {
+		const src = upgradeMediaSrc(img.getAttribute('src') ?? '');
+		const alt = (img.getAttribute('alt') ?? '').replace(/\s+/g, ' ').trim();
+		if (src) images.push({ src, alt });
+	}
+
+	const frame = ownRedesign<HTMLElement>(art, EMBEDDED_POST)[0];
+	const quotedArt = frame?.querySelector<HTMLElement>('article') ?? frame;
+	const quoted = quotedArt ? parseRedesignTweet(quotedArt) : null;
+
+	return {
+		id,
+		name,
+		handle,
+		date: snowflakeDate(id),
+		permalink: status ? `https://x.com/${status.handle}/status/${id}` : '',
+		textLines,
+		images,
+		quoted,
+	};
+}
+
+function collectRedesign(doc: Document, statusId: string): Collected | null {
+	const posts = Array.from(doc.querySelectorAll<HTMLElement>('article')).filter(
+		art => !art.parentElement?.closest('article') && redesignStatus(art)
+	);
+	if (posts.length === 0) return null;
+	const mainArt = posts.find(art => redesignStatus(art)?.id === statusId) ?? posts[0];
+
+	// Walk the conversation list in order, stopping at the first item after the
+	// focal post that carries a heading ("Discover more" and the like).
+	const list = mainArt.closest('li')?.parentElement;
+	let ordered = posts;
+	if (list) {
+		ordered = [];
+		for (const item of Array.from(list.children)) {
+			const itemPosts = posts.filter(p => item.contains(p));
+			if (ordered.includes(mainArt) && !itemPosts.includes(mainArt) && item.querySelector('h2')) break;
+			ordered.push(...itemPosts);
+		}
+	}
+	const mainIndex = ordered.indexOf(mainArt);
+	return {
+		main: parseRedesignTweet(mainArt),
+		rest: ordered.slice(mainIndex + 1).map(parseRedesignTweet),
+	};
+}
+
+// ---------------------------------------------------------------------------
 // Shared HTML building
 // ---------------------------------------------------------------------------
 
@@ -310,6 +425,22 @@ function replyHtml(reply: ParsedTweet): string {
 }
 
 /**
+ * Whether `xPost` should replace defuddle's result: when defuddle fell back to
+ * its generic reader (no `extractorType`), or when its TwitterExtractor anchored
+ * on a different author's post than the focal one (it misses the focal post on
+ * the logged-in redesign markup and promotes the first reply). A defuddle
+ * extraction of the right post is left alone.
+ */
+export function shouldOverrideDefuddle(
+	xPost: XPostOverride,
+	defuddled: { extractorType?: string; author?: string; variables?: Record<string, string> }
+): boolean {
+	if (!defuddled.extractorType) return true;
+	const defuddleAuthor = defuddled.variables?.tweetAuthor || defuddled.author || '';
+	return xPost.author.toLowerCase() !== defuddleAuthor.toLowerCase();
+}
+
+/**
  * Extract a clean X post (+ self-reply thread + replies) from either the classic
  * or the new markup. Returns null when the page can't be parsed as an X status
  * page. Callers should only invoke this when defuddle fell back to its generic
@@ -323,7 +454,7 @@ export function extractXPost(doc: Document, url: string): XPostOverride | null {
 		? collectNew(doc, statusId)
 		: doc.querySelector('article[data-testid="tweet"]')
 			? collectClassic(doc, statusId)
-			: null;
+			: collectRedesign(doc, statusId);
 	if (!collected) return null;
 
 	const { main, rest } = collected;

@@ -12,7 +12,7 @@ import { saveFile } from './utils/file-utils';
 import { debugLog } from './utils/debug';
 import { updateSidebarWidth, addResizeHandle, cleanupResizeHandlers } from './utils/iframe-resize';
 import { parseForClip } from './utils/clip-utils';
-import { extractXPost, isXStatusUrl } from './utils/x-post-extractor';
+import { extractXPost, isXStatusUrl, shouldOverrideDefuddle } from './utils/x-post-extractor';
 import { extractChatGPTConversation, isChatGPTConversationUrl } from './utils/chatgpt-conversation-extractor';
 
 declare global {
@@ -248,13 +248,15 @@ declare global {
 
 				// Fork-local override for X status pages when defuddle fell back to its
 				// generic reader (no site-specific extractorType) — without this the
-				// generic reader collapses the tweet's newlines into one dense paragraph.
-				// Gated on `!extractorType` so a working defuddle TwitterExtractor is
-				// never clobbered; handles both the classic and new X markup variants.
+				// generic reader collapses the tweet's newlines into one dense paragraph —
+				// or when its TwitterExtractor anchored on the wrong post (logged-in
+				// redesign: the focal post is missed and the first reply becomes the
+				// post). A defuddle extraction of the right post is never clobbered.
 				let xPost = null;
-				if (!defuddled.extractorType && isXStatusUrl(document.URL)) {
+				if (isXStatusUrl(document.URL)) {
 					try {
 						xPost = extractXPost(document, document.URL);
+						if (xPost && !shouldOverrideDefuddle(xPost, defuddled)) xPost = null;
 					} catch (e) {
 						debugLog('Clipper', 'X post extraction failed, using defuddle output', e);
 					}

@@ -249,7 +249,7 @@ closed. This is an accepted trade-off for making the popup responsive.
 
 ### Problem
 
-X serves (at least) **two different web front-ends** for a tweet, chosen by
+X serves (at least) **three different web front-ends** for a tweet, chosen by
 session/rollout (observed: logged-out → new, logged-in → classic — not
 guaranteed):
 
@@ -259,6 +259,11 @@ guaranteed):
 2. **New** lightweight Tailwind page — `article[data-tweet-id]`,
    `white-space: pre-wrap` text nodes, **no `data-testid` at all**. Line breaks
    are real `\n` made visible only by the pre-wrap CSS.
+3. **Redesign (Nov 2026)** — bare `<article>`s in a `<ul>` of `<li>`s, with
+   neither `data-testid` nor `data-tweet-id`; a post is identified by its own
+   `/<handle>/status/<id>` links. Logged in, the **focal post has no bare
+   permalink** — only `/status/<id>/history`, `/analytics`, `/quotes` — and the
+   list ends in a "Discover more" `<li>` holding its `<h2>` *and* unrelated posts.
 
 `defuddle` ships a `TwitterExtractor` that only understands markup (1). On markup
 (2) its `canExtract()` returns false; and on markup (1) it sometimes still does
@@ -270,25 +275,33 @@ CSS the Markdown step never sees — into a single dense, unreadable paragraph.
 
 ### Solution — `utils/x-post-extractor.ts`
 
-A fork-local extractor that reads **both** markups and mirrors defuddle's
+A fork-local extractor that reads **all three** markups and mirrors defuddle's
 `TwitterExtractor` output:
 
 - `extractXPost(doc, url)` returns an override `{ content, title, author, site,
   description, published?, extractedContent }` or `null`. It picks the markup
   (`article[data-tweet-id]` → new path, else `article[data-testid="tweet"]` →
-  classic path), splits the tweet text on `\n` into `<p>` paragraphs (**the core
+  classic path, else `collectRedesign`), splits the tweet text on `\n` into `<p>` paragraphs (**the core
   fix**), keeps emoji `<img alt>` as inline text, upgrades media images to
   `&name=large`, and classifies self-replies by the main author as an appended
   thread (`<hr>`-separated) with other authors' replies in a `## Replies`
   blockquote section.
 - `isXStatusUrl(url)` / `isNewXPostPage(doc, url)` are helpers for gating/tests.
 
-`content.ts`'s `getPageContent` handler runs `extractXPost` **only when defuddle
-produced no `extractorType`** (i.e. it fell back to the generic reader) on an X
-status URL, then overrides `defuddled.content/title/author/site/description/
-published/variables`. Gating on `!extractorType` guarantees a *working* defuddle
-`TwitterExtractor` is never clobbered, while still rescuing every case where
-defuddle fell back — regardless of which markup X served. All other metadata
+Since defuddle 0.19 its `TwitterExtractor` also reads markup (3), but only finds
+posts by a bare permalink, so on the logged-in page it drops the focal post,
+promotes the first reply to "the post", and appends the "Discover more" posts as
+comments. `extractXPost` parses (3) too (`collectRedesign`): it picks the focal
+post by the URL's status id from *any* of its status links, skips ads (no status
+link), and stops at the first heading `<li>` after the focal post.
+
+`content.ts`'s `getPageContent` handler runs `extractXPost` on X status URLs and
+uses it when `shouldOverrideDefuddle` says so: **defuddle produced no
+`extractorType`** (it fell back to the generic reader), **or defuddle's
+`tweetAuthor` differs from the focal post's author** (it anchored on a reply). It
+then overrides `defuddled.content/title/author/site/description/
+published/variables`; a defuddle extraction of the right post is never
+clobbered. All other metadata
 (favicon, image, schemaOrgData, wordCount) stays from defuddle, and a try/catch
 falls back to defuddle's output on any error.
 

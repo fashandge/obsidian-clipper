@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, test, expect, beforeEach } from 'vitest';
-import { isNewXPostPage, isXStatusUrl, extractXPost } from './x-post-extractor';
+import { isNewXPostPage, isXStatusUrl, extractXPost, shouldOverrideDefuddle } from './x-post-extractor';
 
 const URL = 'https://x.com/diegocabezas01/status/2072436501263339841';
 
@@ -226,5 +226,69 @@ describe('isXStatusUrl', () => {
 	test('rejects non-status and non-X URLs', () => {
 		expect(isXStatusUrl('https://x.com/home')).toBe(false);
 		expect(isXStatusUrl('https://example.com/a/status/123')).toBe(false);
+	});
+});
+
+// X's Nov-2026 redesign, logged in: bare <article>s in <ul><li>, no data-testid
+// or data-tweet-id. The focal post has NO bare permalink (only /history,
+// /analytics, /quotes), and the list ends in a "Discover more" <li> holding its
+// <h2> plus unrelated posts. defuddle 0.19.x drops the focal post on this markup.
+describe('extractXPost — Nov-2026 redesign markup (logged in)', () => {
+	const rURL = 'https://x.com/mainauthor/status/2126669839108276231';
+	const focal = `
+	<article>
+		<a href="/mainauthor"><img alt="@mainauthor" src="https://pbs.twimg.com/profile_images/1/a.jpg"></a>
+		<span><a href="/mainauthor"><div dir="auto">Main Author</div></a></span>
+		<span><a href="/mainauthor"><span dir="ltr">@mainauthor</span></a></span>
+		<div dir="auto" lang="en"><span>First line of the post.\n\nSecond line, with </span><span><a href="https://t.co/abc" title="https://www.youtube.com/watch?v=full">youtube.com/watch?v=fu…</a></span></div>
+		<img alt="chart" src="https://pbs.twimg.com/media/XYZ?format=png&name=small">
+		<a href="/mainauthor/status/2126669839108276231/history"><time>5:29 AM · Nov 28, 2026</time></a>
+		<a href="/mainauthor/status/2126669839108276231/analytics"><div>24.3K</div><div>Views</div></a>
+		<a href="/mainauthor/status/2126669839108276231/quotes"><span></span></a>
+	</article>`;
+	const reply = (id: string, handle: string, text: string) => `
+	<article>
+		<span><a href="/${handle}"><div dir="auto">${handle} name</div></a></span>
+		<span><a href="/${handle}"><span dir="ltr">@${handle}</span></a></span>
+		<span><a href="/${handle}/status/${id}">Nov 30</a></span>
+		<div dir="auto" lang="en"><span>${text}</span></div>
+	</article>`;
+	const ad = `<article><a href="/advertiser">Advertiser</a><div dir="auto" lang="en">Buy now</div></article>`;
+	const page = `
+	<section><ul>
+		<li><div>${focal}</div></li>
+		<li><div>${reply('2127421090389762146', 'replierone', 'a good reply')}</div></li>
+		<li><div>${ad}</div></li>
+		<li><div>${reply('2127350195717571002', 'repliertwo', 'another reply')}</div></li>
+		<li><h2>Discover more</h2>${reply('2133324631121518950', 'stranger', 'unrelated post')}</li>
+	</ul></section>`;
+
+	beforeEach(() => { document.body.innerHTML = page; });
+
+	test('keeps the focal post as the post, not the first reply', () => {
+		const result = extractXPost(document, rURL)!;
+		expect(result.author).toBe('@mainauthor');
+		expect(result.published).toBe('2026-11-28');
+		expect(result.content).toContain('<p>First line of the post.</p>');
+		expect(result.content).toContain('<p>Second line, with https://www.youtube.com/watch?v=full</p>');
+		expect(result.content).toContain('https://pbs.twimg.com/media/XYZ?format=png&amp;name=large');
+		const repliesIdx = result.content.indexOf('<h2>Replies</h2>');
+		expect(result.content.indexOf('First line')).toBeLessThan(repliesIdx);
+		expect(result.content.indexOf('a good reply')).toBeGreaterThan(repliesIdx);
+		expect(result.content).toContain('<strong>replierone name @replierone</strong>');
+		expect(result.content).toContain('another reply');
+	});
+
+	test('drops ads and stops at the "Discover more" section', () => {
+		const result = extractXPost(document, rURL)!;
+		expect(result.content).not.toContain('Buy now');
+		expect(result.content).not.toContain('unrelated post');
+	});
+
+	test('overrides a defuddle result anchored on a reply, but not a correct one', () => {
+		const result = extractXPost(document, rURL)!;
+		expect(shouldOverrideDefuddle(result, { extractorType: 'twitter', author: '@replierone', variables: { tweetAuthor: '@replierone' } })).toBe(true);
+		expect(shouldOverrideDefuddle(result, { extractorType: 'twitter', author: '@MainAuthor' })).toBe(false);
+		expect(shouldOverrideDefuddle(result, {})).toBe(true);
 	});
 });
