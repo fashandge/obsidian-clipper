@@ -14,6 +14,12 @@ import { updateSidebarWidth, addResizeHandle, cleanupResizeHandlers } from './ut
 import { parseForClip } from './utils/clip-utils';
 import { extractXPost, isXStatusUrl, shouldOverrideDefuddle } from './utils/x-post-extractor';
 import { extractChatGPTConversation, isChatGPTConversationUrl } from './utils/chatgpt-conversation-extractor';
+import {
+	extractClaudeConversationAsync,
+	isClaudeConversationUrl,
+	shouldOverrideClaudeDefuddle,
+} from './utils/claude-conversation-extractor';
+import { extractGeminiConversation, isGeminiConversationUrl } from './utils/gemini-conversation-extractor';
 
 declare global {
 	interface Window {
@@ -289,6 +295,48 @@ declare global {
 					defuddled.description = chatGPT.description;
 					defuddled.wordCount = chatGPT.wordCount;
 					defuddled.variables = { ...defuddled.variables, ...chatGPT.extractedContent };
+				}
+				// Fork-local override for Claude conversations: defuddle's ClaudeExtractor
+				// matches the current CDS markup (setting extractorType = 'claude') but
+				// skips every `div[data-testid="assistant-message"]`, drops multi-block
+				// tool-use replies, and misses turns virtualized out of the DOM.
+				let claude = null;
+				if (isClaudeConversationUrl(document.URL)) {
+					try {
+						claude = await extractClaudeConversationAsync(document, document.URL);
+						if (claude && !shouldOverrideClaudeDefuddle(claude, defuddled)) claude = null;
+					} catch (e) {
+						debugLog('Clipper', 'Claude extraction failed, using defuddle output', e);
+					}
+				}
+				if (claude) {
+					defuddled.content = claude.content;
+					defuddled.title = claude.title;
+					defuddled.site = claude.site;
+					defuddled.description = claude.description;
+					defuddled.wordCount = claude.wordCount;
+					defuddled.variables = { ...defuddled.variables, ...claude.extractedContent };
+				}
+				// Fork-local override for Google Gemini conversations: defuddle's
+				// GeminiExtractor rejects `<title> - Google Gemini` and falls back to the
+				// first sidebar `.title-text` ("Agent"), keeps duplicated screen-reader
+				// `You said …` headings and dead source-chip buttons, and drops embedded
+				// YouTube video cards.
+				let gemini = null;
+				if (isGeminiConversationUrl(document.URL)) {
+					try {
+						gemini = extractGeminiConversation(document, document.URL);
+					} catch (e) {
+						debugLog('Clipper', 'Gemini extraction failed, using defuddle output', e);
+					}
+				}
+				if (gemini) {
+					defuddled.content = gemini.content;
+					defuddled.title = gemini.title;
+					defuddled.site = gemini.site;
+					defuddled.description = gemini.description;
+					defuddled.wordCount = gemini.wordCount;
+					defuddled.variables = { ...defuddled.variables, ...gemini.extractedContent };
 				}
 
 				const extractedContent: { [key: string]: string } = {

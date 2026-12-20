@@ -25,6 +25,8 @@ around it (a selection context-menu, auto-save on open).
 | Background-worker write offload (perf) | `saveToLocalVaultFolder` message | `background.ts`, `core/popup.ts` |
 | X/Twitter post extractor (both markups) | `getPageContent` handler | `utils/x-post-extractor.ts`, `content.ts` |
 | ChatGPT conversation extractor (2026 markup) | `getPageContent` handler | `utils/chatgpt-conversation-extractor.ts`, `content.ts` |
+| Claude conversation extractor (CDS + virtualized turns) | `getPageContent` handler | `utils/claude-conversation-extractor.ts`, `utils/conversation-extractor-utils.ts`, `content.ts` |
+| Google Gemini conversation extractor (title, chips, videos) | `getPageContent` handler | `utils/gemini-conversation-extractor.ts`, `utils/conversation-extractor-utils.ts`, `content.ts` |
 
 ---
 
@@ -366,6 +368,94 @@ turn); generative-UI badges only expose the source's site, not the exact page,
 so their footnotes link to the site origin; chart-like rows (label + value)
 come out as separate lines.
 
+## 7. Claude conversation extractor
+
+### Problem
+
+defuddle's `ClaudeExtractor` (in defuddle 0.19.13) has three failure modes on
+Claude's current CDS (Claude Design System) web UI (`claude.ai/chat/…`,
+`claude.ai/share/…`):
+
+1. **Drops every assistant reply**: `ClaudeExtractor` queries
+   `div[data-testid="user-message"], div[data-testid="assistant-message"], div.font-claude-response`,
+   so `canExtract()` returns `true` (`extractorType = 'claude'`), but its
+   message loop skips any element with `data-testid` other than `user-message`.
+   Since Claude's current UI uses `div[data-testid="assistant-message"]` without
+   `.font-claude-response`, every assistant message is silently dropped (leaving
+   only user prompts, or an empty note when scrolled past them).
+2. **Drops post-tool-use prose blocks**: when Claude runs web search or
+   thinking tools, a single assistant turn contains multiple
+   `[data-reply-words="true"]` / `.standard-markdown` blocks separated by
+   `[data-testid="TurnStatus"]` bars. A singular `querySelector('.standard-markdown')`
+   only captures the short lead-in before the first tool call.
+3. **Virtualized off-screen turns**: Claude's `[data-rocksteady-sizer]`
+   transcript list unmounts off-screen turns into empty `<div class="shell-turn">`
+   placeholders. Opening a chat auto-scrolls to the bottom, so even on a
+   2-message conversation row 0 (the user prompt) can be unmounted at clip time.
+
+### Solution — `utils/claude-conversation-extractor.ts`
+
+- `extractClaudeConversationAsync(doc, url)` detects unmounted `.shell-turn`
+  placeholders (or fewer mounted `[data-testid="transcript-row"]` elements than
+  `data-message-count` / `aria-setsize`) and sweeps `[data-autoscroll-container]`
+  in viewport-sized steps (restoring `scrollTop` in `finally`, capped at 2.5s),
+  harvesting each turn by `data-index` before scrolling away. When all turns are
+  already mounted, no scrolling occurs.
+- Collects all top-level `[data-reply-words="true"]` (falling back to
+  `.standard-markdown` / `.progressive-markdown` and legacy
+  `.font-claude-response`) per assistant turn, stripping `[data-testid="TurnStatus"]`,
+  `[data-testid="message-actions"]`, `[data-testid="paper-finch-chip"]`,
+  `[data-cds="Icon"]` private-use glyphs, buttons, and sr-only nodes.
+- Converts inline `[data-citations]` source pills into deduplicated Markdown
+  footnotes, resolving full titles from hidden `aria-describedby` elements
+  before stripping `[hidden]` nodes. Converts KaTeX math to `<math data-latex>`
+  and strips code-block copy toolbars.
+- `content.ts` runs it on `claude.ai/chat/…` and `claude.ai/share/…` and applies
+  it whenever `shouldOverrideClaudeDefuddle` sees that defuddle fell back to
+  generic, returned fewer messages or empty/truncated content, or left raw
+  citation pills inline. Not browser-gated.
+
+## 8. Google Gemini conversation extractor
+
+### Problem
+
+defuddle's `GeminiExtractor` (in defuddle 0.19.13) has four defects on Gemini's
+current web UI (`gemini.google.com/app/…`, `/u/<n>/app/…`, `/share/…`, `/gem/…`):
+
+1. **Wrong title (`Agent`)**: `document.title` is `"<Conversation Title> - Google Gemini"`.
+   `GeminiExtractor#getTitle()` rejects `document.title` whenever it contains
+   `"Gemini"` and falls back to `document.querySelector('.title-text')`, which
+   matches the first sidebar nav button (`"Agent"`).
+2. **Duplicated screen-reader prompt**: `.query-text` now embeds
+   `<h5 class="cdk-visually-hidden screen-reader-user-query-label">You said …</h5>`,
+   which defuddle copies verbatim above the actual prompt.
+3. **Inline source-chip UI chrome and dropped video cards**: href-less
+   `.source-inline-chip-container` buttons render as dangling indented lines
+   (`Emergent+ 1`, `NVlabs`) inside lists, while embedded YouTube
+   `.base-video-card` carousels are dropped.
+4. **URL coverage**: defuddle's registry only matches `/app/…`, missing
+   `/u/<n>/app/…` and `/share/…`.
+
+### Solution — `utils/gemini-conversation-extractor.ts`
+
+- `extractGeminiTitle(doc)` strips invisible bidi/zero-width marks and the
+  trailing ` - Google Gemini` / ` - Gemini` suffix from `document.title`, then
+  checks only scoped active-conversation / immersive-panel selectors (such as
+  `conversations-list a[aria-current="page"] .title-text` — never bare
+  `.title-text`), falling back to `'Google Gemini'` when the session has no
+  title yet.
+- Removes `.cdk-visually-hidden` / `.screen-reader-user-query-label` from user
+  prompts and removes `.source-inline-chip-container`, `sources-carousel-inline`,
+  `source-footnote`, `.hide-from-message-actions`, buttons, and icon elements
+  from assistant replies.
+- Preserves LaTeX math (`.math-inline[data-math]` / `.math-block[data-math]` →
+  `<math data-latex>`), tables, code blocks, and `browse-item` footnotes, and
+  converts `.base-video-card` YouTube thumbnails (`i.ytimg.com/vi/<id>/…`) into
+  clickable Markdown links.
+- Shared DOM/HTML/footnote/math helpers live in
+  `utils/conversation-extractor-utils.ts`. `content.ts` applies the override on
+  Gemini conversation URLs whenever turns are extracted. Not browser-gated.
+
 ## Files added by the fork
 
 ```
@@ -374,6 +464,9 @@ src/utils/local-vault-writer.ts       saveToLocalVault + filename/merge logic
 src/utils/title-normalizer.ts         filename title normalization
 src/utils/x-post-extractor.ts         X/Twitter new-markup extractor (+ .test.ts)
 src/utils/chatgpt-conversation-extractor.ts  ChatGPT 2026-markup extractor (+ .test.ts)
+src/utils/conversation-extractor-utils.ts    Shared HTML/footnote/math helpers for conversation extractors
+src/utils/claude-conversation-extractor.ts   Claude CDS + virtualized-turn extractor (+ .test.ts)
+src/utils/gemini-conversation-extractor.ts   Google Gemini conversation extractor (+ .test.ts)
 src/types/file-system-access.d.ts     ambient types for the File System Access API
 src/utils/local-vault-writer.test.ts  writer unit tests
 src/utils/storage-utils.test.ts       settings/stat tests
@@ -384,7 +477,7 @@ docs/design/fork-additions.md         this document
 Notably touched upstream files: `core/popup.ts` (save flow, auto-save, selection
 clip, permission priming), `background.ts` (context menu, selection snapshot
 cache, `saveToLocalVaultFolder` offload), `managers/general-settings.ts` (bind /
-reconnect / clear folder UI), `content.ts` (X and ChatGPT extractor overrides),
+reconnect / clear folder UI), `content.ts` (X, ChatGPT, Claude, and Gemini extractor overrides),
 `types/types.ts`, and the locale catalogs.
 
 ## Browser support
