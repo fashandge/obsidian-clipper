@@ -13,6 +13,7 @@ import { debugLog } from './utils/debug';
 import { updateSidebarWidth, addResizeHandle, cleanupResizeHandlers } from './utils/iframe-resize';
 import { parseForClip } from './utils/clip-utils';
 import { extractXPost, isXStatusUrl, shouldOverrideDefuddle } from './utils/x-post-extractor';
+import { sweepXConversation } from './utils/x-conversation-sweep';
 import { extractChatGPTConversation, isChatGPTConversationUrl } from './utils/chatgpt-conversation-extractor';
 import {
 	extractClaudeConversationAsync,
@@ -258,23 +259,49 @@ declare global {
 				// or when its TwitterExtractor anchored on the wrong post (logged-in
 				// redesign: the focal post is missed and the first reply becomes the
 				// post). A defuddle extraction of the right post is never clobbered.
-				let xPost = null;
+				//
+				// X also mounts only the posts near the viewport and truncates long ones,
+				// so first sweep the page into a detached copy of the whole conversation
+				// and extract from that. A selection clip doesn't use the page content.
 				if (isXStatusUrl(document.URL)) {
+					let xConversation = null;
+					if (!selectedHtml) {
+						try {
+							xConversation = await sweepXConversation(document);
+						} catch (e) {
+							debugLog('Clipper', 'X conversation sweep failed, using the mounted posts', e);
+						}
+					}
 					try {
-						xPost = extractXPost(document, document.URL);
-						if (xPost && !shouldOverrideDefuddle(xPost, defuddled)) xPost = null;
+						const xDocument = xConversation?.doc ?? document;
+						const xPost = extractXPost(xDocument, document.URL);
+						if (xConversation && xPost) {
+							const swept = new Defuddle(xDocument, { url: document.URL }).parse();
+							defuddled.extractorType = swept.extractorType;
+							defuddled.content = swept.content;
+							defuddled.title = swept.title;
+							defuddled.author = swept.author;
+							defuddled.site = swept.site;
+							defuddled.description = swept.description;
+							defuddled.wordCount = swept.wordCount;
+							defuddled.variables = { ...defuddled.variables, ...swept.variables };
+							if (xPost.published) defuddled.published = xPost.published;
+						}
+						if (xPost && shouldOverrideDefuddle(xPost, defuddled)) {
+							defuddled.content = xPost.content;
+							defuddled.title = xPost.title;
+							defuddled.author = xPost.author;
+							defuddled.site = xPost.site;
+							defuddled.description = xPost.description;
+							if (xPost.published) defuddled.published = xPost.published;
+							defuddled.variables = { ...defuddled.variables, ...xPost.extractedContent };
+						}
+						if (xConversation?.truncated && xPost) {
+							defuddled.content += '<p><em>Clipping stopped at the time limit; X has more replies to this post.</em></p>';
+						}
 					} catch (e) {
 						debugLog('Clipper', 'X post extraction failed, using defuddle output', e);
 					}
-				}
-				if (xPost) {
-					defuddled.content = xPost.content;
-					defuddled.title = xPost.title;
-					defuddled.author = xPost.author;
-					defuddled.site = xPost.site;
-					defuddled.description = xPost.description;
-					if (xPost.published) defuddled.published = xPost.published;
-					defuddled.variables = { ...defuddled.variables, ...xPost.extractedContent };
 				}
 				// Fork-local override for ChatGPT conversations: defuddle's ChatGPT
 				// extractor only knows the old conversation-turn markup, and its generic

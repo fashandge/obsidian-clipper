@@ -23,7 +23,8 @@ around it (a selection context-menu, auto-save on open).
 | "Clip selection as new note" context menu | Right-click menu | `background.ts`, `content.ts`, `core/popup.ts` |
 | Auto-save to local folder on popup open | `autoSaveLocalFolderOnOpen` setting | `core/popup.ts` |
 | Background-worker write offload (perf) | `saveToLocalVaultFolder` message | `background.ts`, `core/popup.ts` |
-| X/Twitter post extractor (both markups) | `getPageContent` handler | `utils/x-post-extractor.ts`, `content.ts` |
+| X/Twitter post extractor (all three markups) | `getPageContent` handler | `utils/x-post-extractor.ts`, `content.ts` |
+| X conversation sweep (whole thread + replies) | `getPageContent` handler | `utils/x-conversation-sweep.ts`, `content.ts` |
 | ChatGPT conversation extractor (2026 markup) | `getPageContent` handler | `utils/chatgpt-conversation-extractor.ts`, `content.ts` |
 | Claude conversation extractor (CDS + virtualized turns) | `getPageContent` handler | `utils/claude-conversation-extractor.ts`, `utils/conversation-extractor-utils.ts`, `content.ts` |
 | Google Gemini conversation extractor (title, chips, videos) | `getPageContent` handler | `utils/gemini-conversation-extractor.ts`, `utils/conversation-extractor-utils.ts`, `content.ts` |
@@ -307,6 +308,28 @@ clobbered. All other metadata
 (favicon, image, schemaOrgData, wordCount) stays from defuddle, and a try/catch
 falls back to defuddle's output on any error.
 
+### Whole conversations — `utils/x-conversation-sweep.ts`
+
+X mounts only the posts near the viewport (classic markup) and cuts long posts
+short behind an in-place "Show more" button (classic and redesign), so one read of
+the page gives the first few posts of a thread, truncated, and few or no replies.
+Before extracting, `getPageContent` calls `sweepXConversation(document)`, which:
+
+- scrolls from the top, clicks "Show more" (never inside a quoted post, where it
+  would navigate away), and restores the scroll position afterwards;
+- copies each conversation item once, in order, into a detached document **with
+  X's own markup**, keeping the separator cells that mark where a reply chain ends
+  and leaving out ads (no permalink) and "Discover more". defuddle and
+  `extractXPost` then read that copy exactly as they read a live page, under the
+  same `shouldOverrideDefuddle` gate, so link cards and reply nesting survive;
+- stops collecting replies after 8 s, but always finishes the author's own thread
+  (30 s hard limit). If it stopped early, the note ends with a line saying so.
+
+Calls for the same URL share one sweep for 60 s, because the popup can request the
+page several times. The sweep is skipped for selection clips, X Articles and the
+`article[data-tweet-id]` markup. Replies behind "Show replies" are not opened. The
+"copy Markdown" and "save Markdown file" actions do not sweep.
+
 This is **not** browser-gated — it helps X clips on Chrome, Firefox, and Safari.
 Because defuddle's `ExtractorRegistry` is not exported from the package's public
 entry points, the override lives in the extension rather than being registered as
@@ -463,6 +486,7 @@ src/utils/local-vault-storage.ts      IndexedDB handle storage + permission help
 src/utils/local-vault-writer.ts       saveToLocalVault + filename/merge logic
 src/utils/title-normalizer.ts         filename title normalization
 src/utils/x-post-extractor.ts         X/Twitter new-markup extractor (+ .test.ts)
+src/utils/x-conversation-sweep.ts     X scroll-and-expand sweep (+ .test.ts)
 src/utils/chatgpt-conversation-extractor.ts  ChatGPT 2026-markup extractor (+ .test.ts)
 src/utils/conversation-extractor-utils.ts    Shared HTML/footnote/math helpers for conversation extractors
 src/utils/claude-conversation-extractor.ts   Claude CDS + virtualized-turn extractor (+ .test.ts)

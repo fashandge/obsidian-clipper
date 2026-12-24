@@ -293,7 +293,7 @@ function ownRedesign<T extends Element>(root: HTMLElement, selector: string): T[
 }
 
 /** The post's author handle and id, from any of its own status links. */
-function redesignStatus(art: HTMLElement): { handle: string; id: string } | null {
+export function redesignStatus(art: HTMLElement): { handle: string; id: string } | null {
 	for (const a of ownRedesign<HTMLAnchorElement>(art, 'a[href]')) {
 		const m = (a.getAttribute('href') ?? '').match(REDESIGN_STATUS_HREF_RE);
 		if (m) return { handle: m[1], id: m[2] };
